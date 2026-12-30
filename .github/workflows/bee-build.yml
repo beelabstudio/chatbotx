@@ -170,6 +170,10 @@ jobs:
           set -euo pipefail
           export DC="docker compose -p smoke -f docker-compose.yml -f docker-compose.smoke.yml"
           if ! grep -rq "AUDIT_LOG_STDOUT" ../packages/business/src; then
+            # Fail closed if the audit script exists but the symbol is gone (patch removed/renamed).
+            if [ -e ../.bee/audit-smoke.sh ]; then
+              echo "::error::.bee/audit-smoke.sh exists but AUDIT_LOG_STDOUT is not in packages/business/src"; exit 1
+            fi
             echo "::notice::AUDIT_LOG_STDOUT patch not present in this commit; AUDIT smoke skipped."
             exit 0
           fi
@@ -181,12 +185,12 @@ jobs:
         working-directory: compose-upstream
         run: |
           dc="docker compose -p smoke -f docker-compose.yml -f docker-compose.smoke.yml"
-          $dc logs --no-color --tail 80 builder worker || true
+          $dc logs --no-color builder worker 2>&1 | grep -v "Applied migration\|Queue depth\|scan completed\|enqueued recurring\|finalizeBroadcasts" | tail -120 || true
           $dc down -v || true
 
-      # ---- publish (push to bee/main or manual dispatch from it only) ----
+      # ---- publish: only from bee/main (push or manual dispatch on that ref); never a PR or another branch ----
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/bee/main'
+        if: github.ref == 'refs/heads/bee/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -194,7 +198,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push and record digests
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/bee/main'
+        if: github.ref == 'refs/heads/bee/main' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           {
@@ -213,18 +217,29 @@ jobs:
       # Guard: the packages MUST NOT be anonymously readable (enterprise/ is under a
       # commercial licence). Fails the job if an anonymous token can read the manifest.
       - name: Assert packages are private
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/bee/main'
+        if: github.ref == 'refs/heads/bee/main' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           for name in builder worker; do
             repo="beelabstudio/chatbotx-${name}"
-            tok="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token)"
-            code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${tok}" \
-              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            # Private package: the anonymous token endpoint answers 401/403 (public: 200).
+            # Anything else (5xx, network) fails the job rather than passing silently.
+            tcode="$(curl -sS -o "$RUNNER_TEMP/tok.json" -w '%{http_code}' "https://ghcr.io/token?scope=repository:${repo}:pull")"
+            case "$tcode" in
+              401|403) echo "${repo}: anonymous token denied (HTTP ${tcode}) -> private"; continue ;;
+              200) tok="$(jq -r '.token // empty' "$RUNNER_TEMP/tok.json")" ;;
+              *) echo "::error::${repo}: unexpected HTTP ${tcode} from the token endpoint"; exit 1 ;;
+            esac
+            [ -n "$tok" ] || { echo "::error::${repo}: token endpoint returned 200 without a token"; exit 1; }
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${tok}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
               "https://ghcr.io/v2/${repo}/manifests/${{ steps.meta.outputs.tag }}")"
             echo "${repo}: anonymous manifest HTTP ${code}"
-            if [ "$code" = "200" ]; then
-              echo "::error::${repo} is PUBLIC. Set it to private in the org package settings and delete the published version."
-              exit 1
-            fi
+            # Fail closed: only 401/403/404 prove the manifest is not anonymously readable.
+            # 200 = public; 429/5xx/anything else = unknown, so fail rather than pass.
+            case "$code" in
+              401|403|404) ;;
+              200) echo "::error::${repo} is PUBLIC. Set it to private in the org package settings and delete the published version."; exit 1 ;;
+              *) echo "::error::${repo}: unexpected HTTP ${code} checking anonymous manifest access; cannot confirm private"; exit 1 ;;
+            esac
           done
